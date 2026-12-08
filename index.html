@@ -166,7 +166,9 @@
         .autocomplete-item:hover{background:#333;color:#E6B800}
         #camera-modal{position:fixed;inset:0;background:#000;z-index:0;display:none;flex-direction:column;pointer-events:none}
         #camera-modal.active{display:flex;pointer-events:auto}
-        #camera-feed{flex:1;width:100%;height:100%;object-fit:cover}
+        /* Keep the camera screen completely black while the camera is starting. */
+        #camera-feed{flex:1;width:100%;height:100%;object-fit:cover;background:#000;opacity:0;transition:opacity .12s}
+        #camera-modal.camera-ready #camera-feed{opacity:1}
         #reg-camera-modal{position:fixed;inset:0;background:#000;z-index:500;display:none;flex-direction:column}
         #reg-camera-modal.active{display:flex}
         #reg-camera-feed{width:100%;height:100%;object-fit:cover}
@@ -1168,6 +1170,8 @@
         fileBtn.addEventListener('click', function () { vibrate(30); animateButton(this); isAttendanceScan = true; qrHiddenInput.click(); });
         
         async function openCam() {
+            cameraModal.classList.remove('camera-ready');
+            cameraFeed.srcObject = null;
             cameraModal.classList.add('active'); toggleScanBtn.classList.add('camera-running');
             toggleScanBtn.innerHTML = iconStop; toggleScanBtn.title = "Stop Camera";
             try {
@@ -1182,7 +1186,15 @@
                     catch (e2) { throw e2; }
                 }
                 videoStream = stream; cameraFeed.srcObject = stream;
-                await cameraFeed.play(); scanCam();
+                await cameraFeed.play();
+                if (cameraFeed.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+                    cameraModal.classList.add('camera-ready');
+                } else {
+                    cameraFeed.addEventListener('loadeddata', () => {
+                        if (cameraModal.classList.contains('active')) cameraModal.classList.add('camera-ready');
+                    }, { once: true });
+                }
+                scanCam();
             } catch (e) {
                 if (e.name === 'NotAllowedError') showToast("Camera permission denied", true);
                 else if (e.name === 'NotFoundError') showToast("No camera found", true);
@@ -1193,7 +1205,9 @@
         }
         function closeCam() {
             if (videoStream) { videoStream.getTracks().forEach(t => t.stop()); videoStream = null; }
-            cameraModal.classList.remove('active'); toggleScanBtn.classList.remove('camera-running');
+            cameraModal.classList.remove('active', 'camera-ready');
+            cameraFeed.srcObject = null;
+            toggleScanBtn.classList.remove('camera-running');
             toggleScanBtn.innerHTML = iconExpand; toggleScanBtn.title = "Open Camera";
         }
         
