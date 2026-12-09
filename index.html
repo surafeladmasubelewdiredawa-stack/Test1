@@ -546,7 +546,10 @@
                 date: row.dataset.date || '', time: row.dataset.time || '',
                 startMark: row.dataset.startMark || 1, marks,
                 total: row.cells[29].textContent, percent: row.cells[30].textContent,
-                payment: row.cells[31].textContent
+                payment: row.cells[31].textContent,
+                sourceManaged: row.dataset.sourceManaged === 'true',
+                sourceStudentId: row.dataset.sourceStudentId || '',
+                attendanceGroup: row.dataset.attendanceGroup || ''
             };
         }
 
@@ -570,6 +573,9 @@
                 row.dataset.gender = s.gender||''; row.dataset.phone = s.phone||'';
                 row.dataset.date = s.date||''; row.dataset.time = s.time||'';
                 row.dataset.startMark = s.startMark||1;
+                row.dataset.sourceManaged = s.sourceManaged ? 'true' : 'false';
+                row.dataset.sourceStudentId = s.sourceStudentId || '';
+                row.dataset.attendanceGroup = s.attendanceGroup || '';
                 rows.push(row); c++;
             });
             rows.sort((a, b) => a.cells[1].textContent.trim().toLowerCase().localeCompare(b.cells[1].textContent.trim().toLowerCase()));
@@ -726,6 +732,110 @@
                 localStorage.setItem('attendance_deleted', '[]');
             }, (err) => { console.error("Firebase read error:", err); });
         }
+
+        // Live mirror from the Fre Haymanot student app:
+        // only records assigned to the የወጣቶች attendance group are imported.
+        // The source app remains authoritative for name/details; attendance marks
+        // entered in this Sunday app are preserved when the source roster changes.
+        const YOUTH_SOURCE_FIREBASE = {
+            apiKey: "AIzaSyCMRTFoqIbgPGROK37ZPgiV_aYr7vqmIxU",
+            authDomain: "fre-haymanot.firebaseapp.com",
+            databaseURL: "https://fre-haymanot-default-rtdb.firebaseio.com",
+            projectId: "fre-haymanot",
+            storageBucket: "fre-haymanot.firebasestorage.app",
+            messagingSenderId: "955601767630",
+            appId: "1:955601767630:web:005b7f0d8a9f0dde7a549f"
+        };
+        let youthSourceUnsubscribe = null;
+        let youthSourceStarting = false;
+
+        function youthTargetKey(sourceId) {
+            return 'YOUTH_' + String(sourceId || '').replaceAll('.', '_').replaceAll('#', '_').replaceAll('$', '_').replaceAll('[', '_').replaceAll(']', '_').replaceAll('/', '_');
+        }
+        function applyYouthSourceRoster(rawRoster) {
+            const sourceStudents = Array.isArray(rawRoster)
+                ? rawRoster
+                : Object.values(rawRoster || {});
+            const youth = sourceStudents.filter(st =>
+                st && st.id != null && String(st.attendanceGroup || '').trim() === 'የወጣቶች'
+            );
+
+            let current = {};
+            try { current = JSON.parse(localStorage.getItem('attendance_students') || '{}') || {}; }
+            catch (e) { current = {}; }
+
+            const previousImportedKeys = Object.keys(current).filter(k =>
+                current[k] && (current[k].sourceManaged === true || k.startsWith('YOUTH_'))
+            );
+            const next = {};
+            Object.keys(current).forEach(k => {
+                if (!previousImportedKeys.includes(k) && current[k]) next[k] = current[k];
+            });
+
+            youth.forEach(st => {
+                const key = youthTargetKey(st.id);
+                const old = current[key] || {};
+                const fullName = `${st.firstName || ''} ${st.lastName || ''}`.trim();
+                const genderValue = st.sex || st.gender || '';
+                const blankMarks = Array.from({ length: 26 }, () => ({ html: '', value: '', title: '', date: '' }));
+                next[key] = {
+                    ...old,
+                    name: fullName || old.name || 'Unnamed Student',
+                    gender: String(genderValue).charAt(0).toUpperCase() || old.gender || '',
+                    church: st.churchName || old.church || '',
+                    christ: st.christName || old.christ || '',
+                    fullname: fullName || old.fullname || '',
+                    phone: st.phone || old.phone || '',
+                    date: old.date || '',
+                    time: old.time || '',
+                    startMark: old.startMark || st.startMark || 1,
+                    marks: Array.isArray(old.marks) ? old.marks : blankMarks,
+                    total: old.total ?? 0,
+                    percent: old.percent ?? 0,
+                    payment: old.payment || 'U',
+                    sourceManaged: true,
+                    sourceStudentId: String(st.id),
+                    attendanceGroup: 'የወጣቶች'
+                };
+            });
+
+            const changed = JSON.stringify(current) !== JSON.stringify(next);
+            if (!changed) return;
+
+            const removedKeys = previousImportedKeys.filter(k => !Object.prototype.hasOwnProperty.call(next, k));
+            if (removedKeys.length) {
+                let deleted = [];
+                try { deleted = JSON.parse(localStorage.getItem('attendance_deleted') || '[]'); } catch (e) {}
+                removedKeys.forEach(k => { if (!deleted.includes(k)) deleted.push(k); });
+                localStorage.setItem('attendance_deleted', JSON.stringify(deleted));
+            }
+
+            localStorage.setItem('attendance_students', JSON.stringify(next));
+            populateTable(next);
+            // Save the merged roster to this app's own database so its attendance
+            // marks remain available on every Sunday-app device.
+            saveData();
+        }
+
+        async function startYouthSourceMirror() {
+            if (!navigator.onLine || youthSourceUnsubscribe || youthSourceStarting) return;
+            youthSourceStarting = true;
+            try {
+                const fa = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js");
+                const fdb = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js");
+                const sourceApp = fa.initializeApp(YOUTH_SOURCE_FIREBASE, 'SundayYouthRosterSource');
+                const sourceDb = fdb.getDatabase(sourceApp);
+                const sourceRef = fdb.ref(sourceDb, 'students');
+                youthSourceUnsubscribe = fdb.onValue(sourceRef, snap => {
+                    applyYouthSourceRoster(snap.exists() ? snap.val() : {});
+                }, err => console.warn('Youth roster source sync unavailable:', err));
+            } catch (err) {
+                console.warn('Could not connect to Fre Haymanot youth roster:', err);
+            } finally {
+                youthSourceStarting = false;
+            }
+        }
+        window.addEventListener('online', startYouthSourceMirror);
 
         function saveData() {
             const rows = document.querySelectorAll('#student-table-body tr');
@@ -995,6 +1105,12 @@
 
         document.getElementById('popup-delete-btn').addEventListener('click', () => {
             if (!selectedDetailRow) return;
+            if (selectedDetailRow.dataset.sourceManaged === 'true') {
+                detailPopup.classList.remove('active');
+                showToast('Edit or delete this student in the Student ID app');
+                selectedDetailRow = null;
+                return;
+            }
             const name = selectedDetailRow.cells[1].textContent.trim();
             detailPopup.classList.remove('active'); showConfirm(selectedDetailRow, name);
             afterConfirmAction = () => {
@@ -1671,7 +1787,12 @@
                     if (user) {
                         localStorage.setItem('offline_auth', '1');
                         appLockModal.style.display = 'none'; logoutBtn.style.display = 'flex';
-                        if (navigator.onLine) { await syncLocalToCloud(); loadFirebaseData(); loadHistoryFromFirebase(); }
+                        if (navigator.onLine) {
+                            await syncLocalToCloud();
+                            loadFirebaseData();
+                            loadHistoryFromFirebase();
+                            startYouthSourceMirror();
+                        }
                     } else {
                         appLockModal.style.display = 'flex'; logoutBtn.style.display = 'none';
                         lockInput.value = ''; lockError.style.display = 'none'; lockInput.focus();
@@ -1682,7 +1803,11 @@
                 logoutBtn.addEventListener('click', async () => { await fb.signOut(fb.auth); });
             } else {
                 const wasAuth = localStorage.getItem('offline_auth');
-                if (wasAuth) { appLockModal.style.display = 'none'; logoutBtn.style.display = 'flex'; }
+                if (wasAuth) {
+                    appLockModal.style.display = 'none';
+                    logoutBtn.style.display = 'flex';
+                    startYouthSourceMirror();
+                }
                 else { appLockModal.style.display = 'flex'; lockInput.focus(); }
                 lockBtn.addEventListener('click', () => {
                     if (lockInput.value === 'Debebe!') { localStorage.setItem('offline_auth', '1'); appLockModal.style.display = 'none'; logoutBtn.style.display = 'flex'; }
