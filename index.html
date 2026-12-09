@@ -737,17 +737,12 @@
         // only records assigned to the የወጣቶች attendance group are imported.
         // The source app remains authoritative for name/details; attendance marks
         // entered in this Sunday app are preserved when the source roster changes.
-        const YOUTH_SOURCE_FIREBASE = {
-            apiKey: "AIzaSyCMRTFoqIbgPGROK37ZPgiV_aYr7vqmIxU",
-            authDomain: "fre-haymanot.firebaseapp.com",
-            databaseURL: "https://fre-haymanot-default-rtdb.firebaseio.com",
-            projectId: "fre-haymanot",
-            storageBucket: "fre-haymanot.firebasestorage.app",
-            messagingSenderId: "955601767630",
-            appId: "1:955601767630:web:005b7f0d8a9f0dde7a549f"
-        };
+        // Read the lightweight youth-only mirror published by the Student ID app.
+        // The auth token/path match that app's existing REST database endpoint.
+        const YOUTH_SOURCE_STREAM_URL = 'https://file-holder-f7af0-default-rtdb.firebaseio.com/users/ZbDjXoOfSFQkYsVATKrPyN0xXIr1/youthRoster.json?auth=ZbDjXoOfSFQkYsVATKrPyN0xXIr1';
         let youthSourceUnsubscribe = null;
         let youthSourceStarting = false;
+        let youthSourceCache = {};
 
         function youthTargetKey(sourceId) {
             return 'YOUTH_' + String(sourceId || '').replaceAll('.', '_').replaceAll('#', '_').replaceAll('$', '_').replaceAll('[', '_').replaceAll(']', '_').replaceAll('/', '_');
@@ -755,10 +750,8 @@
         function applyYouthSourceRoster(rawRoster) {
             const sourceStudents = Array.isArray(rawRoster)
                 ? rawRoster
-                : Object.values(rawRoster || {});
-            const youth = sourceStudents.filter(st =>
-                st && st.id != null && String(st.attendanceGroup || '').trim() === 'የወጣቶች'
-            );
+                : Object.entries(rawRoster || {}).map(([id, st]) => st ? { ...st, id: st.id || id } : null);
+            const youth = sourceStudents.filter(st => st && st.id != null);
 
             let current = {};
             try { current = JSON.parse(localStorage.getItem('attendance_students') || '{}') || {}; }
@@ -775,20 +768,22 @@
             youth.forEach(st => {
                 const key = youthTargetKey(st.id);
                 const old = current[key] || {};
-                const fullName = `${st.firstName || ''} ${st.lastName || ''}`.trim();
-                const genderValue = st.sex || st.gender || '';
+                const fullName = String(st.fullName || st.user || `${st.firstName || ''} ${st.lastName || ''}`).trim();
+                const genderValue = st.gender || st.sex || '';
+                const timestamp = Number(st.timestamp || 0);
+                const stampDate = timestamp ? new Date(timestamp) : null;
                 const blankMarks = Array.from({ length: 26 }, () => ({ html: '', value: '', title: '', date: '' }));
                 next[key] = {
                     ...old,
                     name: fullName || old.name || 'Unnamed Student',
                     gender: String(genderValue).charAt(0).toUpperCase() || old.gender || '',
                     church: st.churchName || old.church || '',
-                    christ: st.christName || old.christ || '',
+                    christ: st.christName || st.name || old.christ || '',
                     fullname: fullName || old.fullname || '',
                     phone: st.phone || old.phone || '',
-                    date: old.date || '',
-                    time: old.time || '',
-                    startMark: old.startMark || st.startMark || 1,
+                    date: old.date || (stampDate ? stampDate.toLocaleDateString('en-GB') : ''),
+                    time: old.time || (stampDate ? stampDate.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' }) : ''),
+                    startMark: old.startMark || 1,
                     marks: Array.isArray(old.marks) ? old.marks : blankMarks,
                     total: old.total ?? 0,
                     percent: old.percent ?? 0,
@@ -817,25 +812,41 @@
             saveData();
         }
 
+        function applyYouthSourceStreamEvent(event) {
+            try {
+                const message = JSON.parse(event.data || '{}');
+                if (event.type === 'put' && (message.path || '/') === '/') {
+                    youthSourceCache = message.data || {};
+                    applyYouthSourceRoster(youthSourceCache);
+                    return;
+                }
+                if (event.type === 'patch' && (message.path || '/') === '/') {
+                    Object.entries(message.data || {}).forEach(([key, value]) => {
+                        if (value === null) delete youthSourceCache[key];
+                        else youthSourceCache[key] = value;
+                    });
+                    applyYouthSourceRoster(youthSourceCache);
+                }
+            } catch (err) { console.warn('Youth roster stream event could not be read:', err); }
+        }
+
         async function startYouthSourceMirror() {
             if (!navigator.onLine || youthSourceUnsubscribe || youthSourceStarting) return;
             youthSourceStarting = true;
             try {
-                const fa = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js");
-                const fdb = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js");
-                const sourceApp = fa.initializeApp(YOUTH_SOURCE_FIREBASE, 'SundayYouthRosterSource');
-                const sourceDb = fdb.getDatabase(sourceApp);
-                const sourceRef = fdb.ref(sourceDb, 'students');
-                youthSourceUnsubscribe = fdb.onValue(sourceRef, snap => {
-                    applyYouthSourceRoster(snap.exists() ? snap.val() : {});
-                }, err => console.warn('Youth roster source sync unavailable:', err));
+                if (!('EventSource' in window)) throw new Error('Live database stream is not supported in this browser');
+                const stream = new EventSource(YOUTH_SOURCE_STREAM_URL);
+                youthSourceUnsubscribe = stream;
+                stream.addEventListener('put', applyYouthSourceStreamEvent);
+                stream.addEventListener('patch', applyYouthSourceStreamEvent);
+                stream.onerror = () => console.warn('Youth roster stream disconnected; browser will reconnect automatically.');
             } catch (err) {
-                console.warn('Could not connect to Fre Haymanot youth roster:', err);
+                console.warn('Could not connect to the Student ID app youth roster:', err);
             } finally {
                 youthSourceStarting = false;
             }
         }
-        window.addEventListener('online', startYouthSourceMirror);
+        window.addEventListener('online', () => { if (!youthSourceUnsubscribe) startYouthSourceMirror(); });
 
         function saveData() {
             const rows = document.querySelectorAll('#student-table-body tr');
