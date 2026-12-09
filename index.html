@@ -603,10 +603,15 @@
             let mx = 0;
             document.querySelectorAll('#student-table-body tr').forEach(r => {
                 for (let m = 1; m <= 26; m++) {
-                    if (r.cells[2+m] && r.cells[2+m].textContent.trim() !== '' && m > mx) mx = m;
+                    if (r.cells[2+m] && (r.cells[2+m].dataset.value || r.cells[2+m].textContent.trim() !== '') && m > mx) mx = m;
                 }
             });
             return mx;
+        }
+        // A student added while a mark is running joins that mark, not the next one.
+        function getEnrollmentStartMark() {
+            if (isAttendanceOpen && currentAttendanceMark) return currentAttendanceMark;
+            return Math.min(26, getCurrentMaxAttendanceMark() + 1);
         }
         function checkIfAnyMarksExist() {
             let s = 0;
@@ -678,7 +683,7 @@
             countdownInterval = setInterval(() => {
                 tl = getRemaining(); countdownNumber.textContent = formatTime(tl);
                 if (tl <= 300) countdownEl.classList.add('warning'); // Warns at 5 minutes left
-                if (tl <= 0) { stopCountdown(); showToast(`Mark ${currentAttendanceMark} ended`, true); markAbsentAfterTimeout(); markedThisMark.clear(); saveData(); }
+                if (tl <= 0) { finishCurrentAttendanceMark('ended'); }
             }, 1000);
         }
         function stopCountdown() {
@@ -687,22 +692,36 @@
             countdownEl.classList.remove('active', 'warning');
         }
         countdownEl.addEventListener('dblclick', () => {
-            if (isAttendanceOpen) { stopCountdown(); showToast(`Mark ${currentAttendanceMark} stopped`, true); markAbsentAfterTimeout(); }
+            if (isAttendanceOpen) finishCurrentAttendanceMark('stopped');
         });
+        function finishCurrentAttendanceMark(status) {
+            const finishedMark = currentAttendanceMark;
+            stopCountdown();
+            if (finishedMark) {
+                markAbsentAfterTimeout();
+                showToast(`Mark ${finishedMark} ${status}`, true);
+                markedThisMark.clear();
+                localStorage.setItem('attendanceState', JSON.stringify({ isOpen: false, currentMark: finishedMark, markedSet: [] }));
+                saveData();
+            }
+        }
         function markAbsentAfterTimeout() {
             if (!currentAttendanceMark) return;
             const mn = currentAttendanceMark; let any = false;
             document.querySelectorAll('#student-table-body tr').forEach(r => {
-                if (parseInt(r.dataset.startMark || 1) <= mn) {
+                if (parseInt(r.dataset.startMark || 1, 10) <= mn) {
                     const c = r.cells[2+mn];
-                    if (c && c.innerHTML.trim() === '') {
+                    // Use the stored value rather than innerHTML: cells can contain
+                    // whitespace or stale markup while still being unmarked.
+                    if (c && (c.dataset.value == null || c.dataset.value === '')) {
                         setMarkDisplay(c, 0); c.title = `Absent on Mark ${mn}`;
                         c.classList.add('mark-cell'); c.classList.remove('disabled');
                         updateTotals(r); any = true;
                     }
                 }
             });
-            if (any) showToast("Missing marked 0", true); saveData();
+            if (any) showToast("Missing marked 0", true);
+            saveData();
         }
         function saveAttState() {
             if (isAttendanceOpen && currentAttendanceMark)
@@ -783,8 +802,11 @@
                     phone: st.phone || old.phone || '',
                     date: old.date || (stampDate ? stampDate.toLocaleDateString('en-GB') : ''),
                     time: old.time || (stampDate ? stampDate.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' }) : ''),
-                    startMark: old.startMark || 1,
-                    marks: Array.isArray(old.marks) ? old.marks : blankMarks,
+                    startMark: old.startMark || getEnrollmentStartMark(),
+                    marks: Array.isArray(old.marks) ? old.marks : blankMarks.map((mark, index) => {
+                        const start = old.startMark || getEnrollmentStartMark();
+                        return index + 1 < start ? { html: '<span style="color:#ff4d4d;font-size:1.2rem;font-weight:bold">0</span>', value: '0', title: `Absent Mark ${index + 1} (Late)`, date: '' } : mark;
+                    }),
                     total: old.total ?? 0,
                     percent: old.percent ?? 0,
                     payment: old.payment || 'U',
@@ -1176,7 +1198,7 @@
             const phone = document.getElementById('phone').value.trim();
             if (!first || !last || !gender) { showToast("Fill required fields!"); return; }
             if (findStudentRow(`${first} ${last}`)) { showToast("Already registered!"); return; }
-            const now = new Date(), sm = getCurrentMaxAttendanceMark() + 1;
+            const now = new Date(), sm = getEnrollmentStartMark();
             const row = document.createElement('tr'); let mh = '';
             for (let i = 1; i <= 26; i++) mh += '<td></td>';
             row.innerHTML = `<td></td><td>${first} ${last}</td><td>${gender.charAt(0)}</td>${mh}<td>0</td><td>0</td><td>U</td>`;
@@ -1783,7 +1805,9 @@
             } else if (rem <= 0 && st && st.isOpen) {
                 currentAttendanceMark = st.currentMark; markedThisMark = new Set(st.markedSet || []);
                 markAbsentAfterTimeout(); clearCountdownEnd();
-                localStorage.setItem('attendanceState', JSON.stringify({ ...st, isOpen: false }));
+                markedThisMark.clear();
+                localStorage.setItem('attendanceState', JSON.stringify({ ...st, isOpen: false, markedSet: [] }));
+                saveData();
             }
         });
 
