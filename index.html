@@ -770,7 +770,16 @@
             const sourceStudents = Array.isArray(rawRoster)
                 ? rawRoster
                 : Object.entries(rawRoster || {}).map(([id, st]) => st ? { ...st, id: st.id || id } : null);
-            const youth = sourceStudents.filter(st => st && st.id != null);
+            // A source ID is the unique identity. Ignore repeated entries for the
+            // same ID before merging so a stream replay cannot create duplicates.
+            const seenSourceIds = new Set();
+            const youth = sourceStudents.filter(st => {
+                if (!st || st.id == null) return false;
+                const id = String(st.id);
+                if (seenSourceIds.has(id)) return false;
+                seenSourceIds.add(id);
+                return true;
+            });
 
             let current = {};
             try { current = JSON.parse(localStorage.getItem('attendance_students') || '{}') || {}; }
@@ -784,34 +793,57 @@
                 if (!previousImportedKeys.includes(k) && current[k]) next[k] = current[k];
             });
 
+            // Preserve existing attendance marks even if an older duplicate was
+            // stored under a different local key for the same source student.
+            const oldBySourceId = new Map();
+            previousImportedKeys.forEach(k => {
+                const record = current[k];
+                const sid = record && record.sourceStudentId != null ? String(record.sourceStudentId) : '';
+                if (sid && !oldBySourceId.has(sid)) oldBySourceId.set(sid, record);
+            });
+
+            const sourceField = (st, names, fallback) => {
+                for (const name of names) {
+                    if (Object.prototype.hasOwnProperty.call(st, name)) {
+                        return st[name] == null ? '' : String(st[name]);
+                    }
+                }
+                return fallback == null ? '' : String(fallback);
+            };
+
             youth.forEach(st => {
-                const key = youthTargetKey(st.id);
-                const old = current[key] || {};
-                const fullName = String(st.fullName || st.user || `${st.firstName || ''} ${st.lastName || ''}`).trim();
-                const genderValue = st.gender || st.sex || '';
+                const sourceId = String(st.id);
+                const key = youthTargetKey(sourceId);
+                const old = current[key] || oldBySourceId.get(sourceId) || {};
+                const fullName = sourceField(st, ['fullName', 'user'], 
+                    `${st.firstName || ''} ${st.lastName || ''}`.trim() || old.name || '');
+                const genderValue = sourceField(st, ['gender', 'sex'], old.gender || '');
                 const timestamp = Number(st.timestamp || 0);
                 const stampDate = timestamp ? new Date(timestamp) : null;
                 const blankMarks = Array.from({ length: 26 }, () => ({ html: '', value: '', title: '', date: '' }));
+                const startMark = old.startMark || getEnrollmentStartMark();
+
                 next[key] = {
                     ...old,
                     name: fullName || old.name || 'Unnamed Student',
                     gender: String(genderValue).charAt(0).toUpperCase() || old.gender || '',
-                    church: st.churchName || old.church || '',
-                    christ: st.christName || st.name || old.christ || '',
+                    church: sourceField(st, ['churchName', 'church'], old.church || ''),
+                    christ: sourceField(st, ['christName', 'name'], old.christ || ''),
                     fullname: fullName || old.fullname || '',
-                    phone: st.phone || old.phone || '',
+                    phone: sourceField(st, ['phone'], old.phone || ''),
                     date: old.date || (stampDate ? stampDate.toLocaleDateString('en-GB') : ''),
                     time: old.time || (stampDate ? stampDate.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' }) : ''),
-                    startMark: old.startMark || getEnrollmentStartMark(),
+                    startMark,
                     marks: Array.isArray(old.marks) ? old.marks : blankMarks.map((mark, index) => {
-                        const start = old.startMark || getEnrollmentStartMark();
-                        return index + 1 < start ? { html: '<span style="color:#ff4d4d;font-size:1.2rem;font-weight:bold">0</span>', value: '0', title: `Absent Mark ${index + 1} (Late)`, date: '' } : mark;
+                        return index + 1 < startMark
+                            ? { html: '<span style="color:#ff4d4d;font-size:1.2rem;font-weight:bold">0</span>', value: '0', title: `Absent Mark ${index + 1} (Late)`, date: '' }
+                            : mark;
                     }),
                     total: old.total ?? 0,
                     percent: old.percent ?? 0,
                     payment: old.payment || 'U',
                     sourceManaged: true,
-                    sourceStudentId: String(st.id),
+                    sourceStudentId: sourceId,
                     attendanceGroup: 'የወጣቶች'
                 };
             });
@@ -829,23 +861,45 @@
 
             localStorage.setItem('attendance_students', JSON.stringify(next));
             populateTable(next);
-            // Save the merged roster to this app's own database so its attendance
-            // marks remain available on every Sunday-app device.
+            // Persist the merged roster in this app's database. Source profile
+            // fields update, while attendance marks remain from the old record.
             saveData();
+        }
+
+        // Firebase REST streams can send put/patch events at nested paths such as
+        // /studentId. Apply those paths to the cached roster instead of ignoring
+        // them; otherwise edits/deletes from Student ID never reach this app.
+        function setYouthCachePath(path, value, remove) {
+            const parts = String(path || '/').split('/').filter(Boolean);
+            if (!parts.length) {
+                youthSourceCache = remove ? {} : (value || {});
+                return;
+            }
+            let node = youthSourceCache;
+            for (let i = 0; i < parts.length - 1; i++) {
+                const part = parts[i];
+                if (!node[part] || typeof node[part] !== 'object') node[part] = {};
+                node = node[part];
+            }
+            const last = parts[parts.length - 1];
+            if (remove) delete node[last];
+            else node[last] = value;
         }
 
         function applyYouthSourceStreamEvent(event) {
             try {
                 const message = JSON.parse(event.data || '{}');
-                if (event.type === 'put' && (message.path || '/') === '/') {
-                    youthSourceCache = message.data || {};
+                const path = message.path || '/';
+                if (event.type === 'put') {
+                    setYouthCachePath(path, message.data, message.data === null);
                     applyYouthSourceRoster(youthSourceCache);
                     return;
                 }
-                if (event.type === 'patch' && (message.path || '/') === '/') {
-                    Object.entries(message.data || {}).forEach(([key, value]) => {
-                        if (value === null) delete youthSourceCache[key];
-                        else youthSourceCache[key] = value;
+                if (event.type === 'patch') {
+                    const patch = message.data || {};
+                    Object.entries(patch).forEach(([childPath, value]) => {
+                        const fullPath = (path === '/' ? '' : path) + '/' + childPath;
+                        setYouthCachePath(fullPath, value, value === null);
                     });
                     applyYouthSourceRoster(youthSourceCache);
                 }
