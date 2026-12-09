@@ -811,13 +811,58 @@
                 return fallback == null ? '' : String(fallback);
             };
 
+            // Compare incoming students against ALL students already in Attendance,
+            // including manually-added records that do not have a YOUTH_ key.
+            // A matching phone number OR an exact normalized full name (with
+            // compatible gender when both are known) means it is the same student.
+            const normalizeStudentText = value => String(value || '')
+                .normalize('NFKC').toLocaleLowerCase()
+                .replace(/[\u200b-\u200f\uFEFF]/g, '')
+                .replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
+            const normalizeStudentPhone = value => String(value || '').replace(/\D/g, '').replace(/^0+/, '');
+            const existingStudents = Object.entries(next);
+            const importedIdentities = new Set();
+            const importedNames = new Set();
+            const importedPhones = new Set();
+
             youth.forEach(st => {
                 const sourceId = String(st.id);
-                const key = youthTargetKey(sourceId);
-                const old = current[key] || oldBySourceId.get(sourceId) || {};
-                const fullName = sourceField(st, ['fullName', 'user'], 
-                    `${st.firstName || ''} ${st.lastName || ''}`.trim() || old.name || '');
-                const genderValue = sourceField(st, ['gender', 'sex'], old.gender || '');
+                const generatedKey = youthTargetKey(sourceId);
+                const linkedOld = current[generatedKey] || oldBySourceId.get(sourceId) || {};
+                const fullName = sourceField(st, ['fullName', 'user'],
+                    `${st.firstName || ''} ${st.lastName || ''}`.trim() || linkedOld.name || '');
+                const genderValue = sourceField(st, ['gender', 'sex'], linkedOld.gender || '');
+                const incomingName = normalizeStudentText(fullName);
+                const incomingPhone = normalizeStudentPhone(st.phone);
+                const incomingGender = normalizeStudentText(genderValue);
+                const identityKey = incomingPhone ? `p:${incomingPhone}` : `n:${incomingName}|g:${incomingGender}`;
+                // Also reject duplicate entries within the source roster itself.
+                if ((incomingPhone && importedPhones.has(incomingPhone)) ||
+                    (incomingName && importedNames.has(`${incomingName}|g:${incomingGender}`)) ||
+                    importedIdentities.has(identityKey)) return;
+                if (incomingPhone) importedPhones.add(incomingPhone);
+                if (incomingName) importedNames.add(`${incomingName}|g:${incomingGender}`);
+                if (incomingPhone || incomingName) importedIdentities.add(identityKey);
+
+                let matchedKey = null;
+                if (next[generatedKey]) matchedKey = generatedKey;
+                if (!matchedKey && oldBySourceId.has(sourceId)) {
+                    matchedKey = Object.keys(next).find(k => next[k] === oldBySourceId.get(sourceId)) || null;
+                }
+                if (!matchedKey && (incomingPhone || incomingName)) {
+                    for (const [candidateKey, candidate] of existingStudents) {
+                        if (!next[candidateKey] || !candidate) continue;
+                        const candidatePhone = normalizeStudentPhone(candidate.phone);
+                        const candidateName = normalizeStudentText(candidate.fullname || candidate.fullName || candidate.user || candidate.name);
+                        const candidateGender = normalizeStudentText(candidate.gender || candidate.sex);
+                        const samePhone = incomingPhone && candidatePhone && incomingPhone === candidatePhone;
+                        const sameName = incomingName && candidateName && incomingName === candidateName &&
+                            (!incomingGender || !candidateGender || incomingGender === candidateGender);
+                        if (samePhone || sameName) { matchedKey = candidateKey; break; }
+                    }
+                }
+                const key = matchedKey || generatedKey;
+                const old = next[key] || linkedOld || {};
                 const timestamp = Number(st.timestamp || 0);
                 const stampDate = timestamp ? new Date(timestamp) : null;
                 const blankMarks = Array.from({ length: 26 }, () => ({ html: '', value: '', title: '', date: '' }));
