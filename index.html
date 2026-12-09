@@ -834,12 +834,25 @@
             if (!navigator.onLine || youthSourceUnsubscribe || youthSourceStarting) return;
             youthSourceStarting = true;
             try {
+                // Fetch the current roster once immediately. This makes the first
+                // import reliable even if the browser delays/misses the initial
+                // Firebase SSE 'put' event.
+                try {
+                    const response = await fetch(YOUTH_SOURCE_STREAM_URL, { cache: 'no-store' });
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    const initialRoster = await response.json();
+                    youthSourceCache = initialRoster || {};
+                    applyYouthSourceRoster(youthSourceCache);
+                } catch (readErr) {
+                    console.warn('Initial Student ID roster read failed; trying live stream:', readErr);
+                }
+
                 if (!('EventSource' in window)) throw new Error('Live database stream is not supported in this browser');
-                const stream = new EventSource(YOUTH_SOURCE_STREAM_URL);
-                youthSourceUnsubscribe = stream;
-                stream.addEventListener('put', applyYouthSourceStreamEvent);
-                stream.addEventListener('patch', applyYouthSourceStreamEvent);
-                stream.onerror = () => console.warn('Youth roster stream disconnected; browser will reconnect automatically.');
+                const sourceStream = new EventSource(YOUTH_SOURCE_STREAM_URL);
+                youthSourceUnsubscribe = sourceStream;
+                sourceStream.addEventListener('put', applyYouthSourceStreamEvent);
+                sourceStream.addEventListener('patch', applyYouthSourceStreamEvent);
+                sourceStream.onerror = () => console.warn('Youth roster stream disconnected; browser will reconnect automatically.');
             } catch (err) {
                 console.warn('Could not connect to the Student ID app youth roster:', err);
             } finally {
