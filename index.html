@@ -42,9 +42,6 @@
         .countdown.active{opacity:1;pointer-events:auto}
         .countdown.warning{color:#ff4d4d;animation:pulse 1s infinite}
         @keyframes pulse{0%{transform:scale(1)}50%{transform:scale(1.12)}100%{transform:scale(1)}}
-        .sync-badge{position:fixed;top:80px;left:20px;background:#E6B800;color:#3C0028;padding:6px 14px;border-radius:20px;font-size:.75rem;font-weight:600;z-index:11;display:none;align-items:center;gap:6px;box-shadow:0 2px 8px rgba(0,0,0,.4);animation:popIn .3s}
-        .sync-badge.active{display:flex}
-        .sync-badge i{animation:spin 1s linear infinite;color:#3C0028}
         @keyframes spin{0%{transform:rotate(0)}100%{transform:rotate(360deg)}}
         .list-overlay{position:fixed;inset:0;background:rgba(0,0,0,.95);z-index:100;display:flex;flex-direction:column;opacity:0;visibility:hidden;transition:opacity .3s,visibility .3s;padding-top:100px}
         .list-overlay.active{opacity:1;visibility:visible}
@@ -223,7 +220,6 @@
             <div id="history-delete-error">Incorrect Password</div>
         </div>
     </div>
-    <div id="sync-badge" class="sync-badge"><i class="fa-solid fa-rotate"></i> Syncing...</div>
     <div class="top-left">
         <div id="countdown-timer" class="countdown"><span id="countdown-number">2:00:00</span></div>
     </div>
@@ -443,7 +439,6 @@
             localStorage.setItem('att_v', String(localVersion));
         }
 
-        const syncBadge = document.getElementById('sync-badge');
         const clearAllBtn = document.getElementById('clear-all-history-btn');
 
         const animateButton = b => { b.style.transform = 'scale(0.92)'; setTimeout(() => b.style.transform = '', 140); };
@@ -999,7 +994,6 @@
 
         async function syncLocalToCloud() {
             if (!fbReady || !navigator.onLine) return;
-            syncBadge.classList.add('active');
             try {
                 const snap = await fb.get(fb.recordsRef);
                 let fbV = 0, fbData = {};
@@ -1022,7 +1016,6 @@
                 await syncHistoryToFirebase();
                 await syncPendingHistoryDeletions();
             } catch(e) { console.error("[Sync] Error:", e); }
-            syncBadge.classList.remove('active');
         }
 
         async function syncHistoryToFirebase() {
@@ -1921,10 +1914,6 @@
             }
         });
 
-        // Online/offline status text and event listeners removed per request.
-        // The functional navigator.onLine checks elsewhere are kept so the
-        // Firebase sync logic still works; only the visible "Syncing..."
-        // toast and the empty 'offline' handler have been removed.
 
         async function initApp() {
             loadFromLocalStorage(); loadHistoryFromLocalStorage();
