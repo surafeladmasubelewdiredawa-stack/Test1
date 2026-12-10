@@ -14,7 +14,7 @@
  * Bump CACHE_VERSION whenever you ship a new build of index.html so the
  * old cached shell is replaced on the next visit.
  */
-const CACHE_VERSION = "AttendanceApp_v8";
+const CACHE_VERSION = "AttendanceApp_v9";
 const APP_SHELL = [
   "./",
   "./index.html",
