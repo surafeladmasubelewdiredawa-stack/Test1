@@ -256,16 +256,11 @@
         <div class="overlay-top-right">
             <button class="overlay-btn" id="move-history-btn" title="Move to History"><i class="fa-solid fa-box-archive"></i></button>
             <button class="overlay-btn" id="export-menu-btn" title="Export Options"><i class="fa-solid fa-download"></i></button>
-            <button class="overlay-btn" id="register-menu-btn" title="Register Student"><i class="fa-solid fa-user-plus"></i></button>
+            
             <button class="overlay-btn" id="close-list"><i class="fa-solid fa-xmark"></i></button>
         </div>
         <div id="export-context-menu" class="context-menu">
             <button class="menu-item" id="opt-docx"><i class="fa-solid fa-file-word"></i> DOCX</button>
-        </div>
-        <div id="reg-context-menu" class="context-menu">
-            <button class="menu-item" id="opt-manual"><i class="fa-solid fa-pen-to-square"></i> Manual Form</button>
-            <button class="menu-item" id="opt-qr-file"><i class="fa-solid fa-file-image"></i> QR File</button>
-            <button class="menu-item" id="opt-qr-camera"><i class="fa-solid fa-camera"></i> Camera Scan</button>
         </div>
         <div class="table-container">
             <table id="main-table">
@@ -318,7 +313,7 @@
             <div class="popup-field"><span class="popup-label">Date</span><div class="popup-value" id="detail-date"></div></div>
             <div class="popup-field"><span class="popup-label">Time</span><div class="popup-value" id="detail-time"></div></div>
             <div class="popup-actions">
-                <button type="button" id="popup-delete-btn" class="delete-btn">Delete</button>
+                
                 <button type="button" id="popup-paid-btn" class="paid-btn">Paid</button>
             </div>
         </div>
@@ -463,8 +458,6 @@
         const listOverlay = document.getElementById('list-overlay');
         const exportContextMenu = document.getElementById('export-context-menu');
         const exportMenuBtn = document.getElementById('export-menu-btn');
-        const regContextMenu = document.getElementById('reg-context-menu');
-        const regMenuBtn = document.getElementById('register-menu-btn');
         const qrHiddenInput = document.getElementById('qr-hidden-input');
         const processImage = document.getElementById('process-image');
         const formModal = document.getElementById('form-modal');
@@ -729,6 +722,17 @@
             } catch(e) { tableBody.innerHTML = ''; }
         }
 
+        function keepFileHolderStudents(data) {
+            const allowed = {};
+            Object.entries(data || {}).forEach(([key, student]) => {
+                if (student && (student.sourceManaged === true ||
+                    student.sourceStudentId != null || String(key).startsWith('YOUTH_'))) {
+                    allowed[key] = student;
+                }
+            });
+            return allowed;
+        }
+
         function loadFirebaseData() {
             loadFromLocalStorage();
             if (!fbReady || !navigator.onLine) return;
@@ -736,12 +740,14 @@
             unsubscribeRecords = fb.onValue(fb.recordsRef, (snap) => {
                 const rawData = snap.exists() ? snap.val() : {};
                 const fbV = rawData._v || 0;
+                if (localStorage.getItem('att_dirty') === '1') return;
                 if (fbV < localVersion) return;
                 const data = { ...rawData }; delete data._v;
                 const clean = {};
                 for (const [k, v] of Object.entries(data)) { if (v !== null) clean[k] = v; }
-                populateTable(clean);
-                localStorage.setItem('attendance_students', JSON.stringify(clean));
+                const fileHolderOnly = keepFileHolderStudents(clean);
+                populateTable(fileHolderOnly);
+                localStorage.setItem('attendance_students', JSON.stringify(fileHolderOnly));
                 localVersion = fbV; localStorage.setItem('att_v', String(fbV));
                 localStorage.setItem('attendance_deleted', '[]');
             }, (err) => { console.error("Firebase read error:", err); });
@@ -780,13 +786,12 @@
             try { current = JSON.parse(localStorage.getItem('attendance_students') || '{}') || {}; }
             catch (e) { current = {}; }
 
-            const previousImportedKeys = Object.keys(current).filter(k =>
-                current[k] && (current[k].sourceManaged === true || k.startsWith('YOUTH_'))
-            );
+            // File Holder is the only student register. Test 1 must contain
+            // only students currently present in its የወጣቶች source roster.
+            // Treat every existing local/cloud row as replaceable so old manual
+            // registrations cannot reappear after refresh or Firebase sync.
+            const previousImportedKeys = Object.keys(current).filter(k => current[k]);
             const next = {};
-            Object.keys(current).forEach(k => {
-                if (!previousImportedKeys.includes(k) && current[k]) next[k] = current[k];
-            });
 
             // Preserve existing attendance marks even if an older duplicate was
             // stored under a different local key for the same source student.
@@ -975,7 +980,14 @@
                 youthSourceStarting = false;
             }
         }
-        window.addEventListener('online', () => { if (!youthSourceUnsubscribe) startYouthSourceMirror(); });
+        window.addEventListener('online', async () => {
+            if (fbReady) {
+                await syncLocalToCloud();
+                loadFirebaseData();
+                loadHistoryFromFirebase();
+            }
+            if (!youthSourceUnsubscribe) startYouthSourceMirror();
+        });
 
         function saveData() {
             const rows = document.querySelectorAll('#student-table-body tr');
@@ -984,25 +996,52 @@
             bumpVersion();
             localStorage.setItem('attendance_students', JSON.stringify(data));
             saveAttState();
+            // Keep a durable local snapshot first. If the network is unavailable,
+            // the dirty flag tells the next online session to upload this exact state.
+            localStorage.setItem('att_dirty', '1');
+            localStorage.setItem('att_dirty_version', String(localVersion));
             if (navigator.onLine && fbReady) {
-                const pushData = { ...data, _v: localVersion };
+                const saveVersion = localVersion;
+                const pushData = { ...data, _v: saveVersion };
                 const deletedKeys = JSON.parse(localStorage.getItem('attendance_deleted') || '[]');
                 deletedKeys.forEach(k => { pushData[k] = null; });
-                fb.update(fb.recordsRef, pushData).then(() => { localStorage.setItem('attendance_deleted', '[]'); }).catch(err => console.error("Firebase save error:", err));
+                fb.update(fb.recordsRef, pushData).then(() => {
+                    localStorage.setItem('attendance_deleted', '[]');
+                    if (localStorage.getItem('att_dirty_version') === String(saveVersion)) {
+                        localStorage.removeItem('att_dirty');
+                        localStorage.removeItem('att_dirty_version');
+                    }
+                }).catch(err => console.error("Firebase save queued locally:", err));
             }
         }
 
         async function syncLocalToCloud() {
             if (!fbReady || !navigator.onLine) return;
             try {
+                // Local offline attendance edits take priority over the last cloud
+                // snapshot; never overwrite them with stale server data.
+                if (localStorage.getItem('att_dirty') === '1') {
+                    const dirtyVersion = localStorage.getItem('att_dirty_version') || String(localVersion);
+                    const localData = JSON.parse(localStorage.getItem('attendance_students') || '{}');
+                    const pendingPush = { ...keepFileHolderStudents(localData), _v: Number(dirtyVersion) || localVersion };
+                    const pendingDeletes = JSON.parse(localStorage.getItem('attendance_deleted') || '[]');
+                    pendingDeletes.forEach(k => { pendingPush[k] = null; });
+                    await fb.update(fb.recordsRef, pendingPush);
+                    localStorage.setItem('attendance_deleted', '[]');
+                    if (localStorage.getItem('att_dirty_version') === dirtyVersion) {
+                        localStorage.removeItem('att_dirty');
+                        localStorage.removeItem('att_dirty_version');
+                    }
+                }
                 const snap = await fb.get(fb.recordsRef);
                 let fbV = 0, fbData = {};
                 if (snap.exists()) { fbData = snap.val(); fbV = fbData._v || 0; delete fbData._v; }
                 if (fbV > localVersion) {
                     const clean = {};
                     for (const [k, v] of Object.entries(fbData)) { if (v !== null) clean[k] = v; }
-                    populateTable(clean);
-                    localStorage.setItem('attendance_students', JSON.stringify(clean));
+                    const fileHolderOnly = keepFileHolderStudents(clean);
+                    populateTable(fileHolderOnly);
+                    localStorage.setItem('attendance_students', JSON.stringify(fileHolderOnly));
                     localVersion = fbV; localStorage.setItem('att_v', String(fbV));
                     localStorage.setItem('attendance_deleted', '[]');
                 } else if (localVersion > fbV) {
@@ -1012,6 +1051,7 @@
                     deletedKeys.forEach(k => { pushData[k] = null; });
                     await fb.update(fb.recordsRef, pushData);
                     localStorage.setItem('attendance_deleted', '[]');
+                    localStorage.removeItem('att_dirty');
                 }
                 await syncHistoryToFirebase();
                 await syncPendingHistoryDeletions();
@@ -1241,26 +1281,6 @@
         confirmYesBtn.onclick = () => { if (afterConfirmAction) afterConfirmAction(); hideConfirm(); };
         confirmNoBtn.onclick = hideConfirm;
 
-        document.getElementById('popup-delete-btn').addEventListener('click', () => {
-            if (!selectedDetailRow) return;
-            if (selectedDetailRow.dataset.sourceManaged === 'true') {
-                detailPopup.classList.remove('active');
-                showToast('Edit or delete this student in the Student ID app');
-                selectedDetailRow = null;
-                return;
-            }
-            const name = selectedDetailRow.cells[1].textContent.trim();
-            detailPopup.classList.remove('active'); showConfirm(selectedDetailRow, name);
-            afterConfirmAction = () => {
-                const deletedKey = selectedDetailRow.dataset.id;
-                selectedDetailRow.remove(); sortTableAndNumbers();
-                let deletedKeys = JSON.parse(localStorage.getItem('attendance_deleted') || '[]');
-                if (deletedKey && !deletedKeys.includes(deletedKey)) deletedKeys.push(deletedKey);
-                localStorage.setItem('attendance_deleted', JSON.stringify(deletedKeys));
-                saveData(); showToast("Student deleted"); selectedDetailRow = null;
-            };
-        });
-
         document.getElementById('popup-paid-btn').addEventListener('click', () => {
             if (!selectedDetailRow) return;
             const pCell = selectedDetailRow.cells[31];
@@ -1330,7 +1350,7 @@
         document.getElementById('list-btn').addEventListener('click', function () {
             vibrate(30); listOverlay.classList.add('active');
             history.pushState({ page: 'list' }, '');
-            animateButton(this); regContextMenu.classList.remove('active');
+            animateButton(this);
             exportContextMenu.classList.remove('active');
         });
         settingBtn.addEventListener('click', function (e) { e.stopPropagation(); vibrate(30); settingsPanel.classList.toggle('active'); });
@@ -1342,19 +1362,10 @@
         exportMenuBtn.addEventListener('click', function (e) {
             e.stopPropagation(); e.preventDefault(); vibrate(30); animateButton(this);
             exportContextMenu.style.top = '80px'; exportContextMenu.style.right = '75px'; exportContextMenu.style.left = 'auto';
-            exportContextMenu.classList.toggle('active'); regContextMenu.classList.remove('active');
+            exportContextMenu.classList.toggle('active');
         });
-        regMenuBtn.addEventListener('click', function (e) {
-            e.stopPropagation(); e.preventDefault(); vibrate(30); animateButton(this);
-            regContextMenu.style.top = '80px'; regContextMenu.style.right = '20px'; regContextMenu.style.left = 'auto';
-            regContextMenu.classList.toggle('active'); exportContextMenu.classList.remove('active');
-        });
-        document.getElementById('opt-manual').addEventListener('click', () => { vibrate(30); regContextMenu.classList.remove('active'); openFormModal(); });
-        document.getElementById('opt-qr-file').addEventListener('click', () => { vibrate(30); regContextMenu.classList.remove('active'); isAttendanceScan = false; qrHiddenInput.click(); });
-        document.getElementById('opt-qr-camera').addEventListener('click', () => { vibrate(30); regContextMenu.classList.remove('active'); isAttendanceScan = false; openRegCam(); });
         document.addEventListener('click', e => {
             if (exportContextMenu.classList.contains('active') && !exportContextMenu.contains(e.target) && e.target !== exportMenuBtn && !exportMenuBtn.contains(e.target)) exportContextMenu.classList.remove('active');
-            if (regContextMenu.classList.contains('active') && !regContextMenu.contains(e.target) && e.target !== regMenuBtn && !regMenuBtn.contains(e.target)) regContextMenu.classList.remove('active');
             if (settingsPanel.classList.contains('active') && !settingsPanel.contains(e.target) && e.target !== settingBtn && !settingBtn.contains(e.target)) settingsPanel.classList.remove('active');
         });
 
@@ -1908,7 +1919,7 @@
         });
         document.addEventListener('keydown', e => {
             if (e.key === 'Escape') {
-                [listOverlay, formModal, regContextMenu, exportContextMenu, detailPopup, titlePopupModal, archiveTitleModal, settingsPanel, historyModal, historyViewModal].forEach(m => m.classList.remove('active'));
+                [listOverlay, exportContextMenu, detailPopup, titlePopupModal, archiveTitleModal, settingsPanel, historyModal, historyViewModal].forEach(m => m.classList.remove('active'));
                 closeCam(); closeRegCam(); historyDeleteModal.style.display = 'none'; isClearAllMode = false;
                 if (confirmModal.classList.contains('active')) hideConfirm();
             }
@@ -1957,6 +1968,11 @@
             }
         }
 
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('./sw.js').catch(err => console.warn('Service worker registration failed:', err));
+            });
+        }
         initApp();
     </script>
 </body>
