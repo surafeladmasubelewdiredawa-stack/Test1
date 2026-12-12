@@ -2011,6 +2011,8 @@
             return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
         }
         function showUnlocked() {
+            // Persist this device's unlocked state; ask again only after explicit Logout.
+            localStorage.setItem('test1_logged_in', 'true');
             appLockModal.style.display = 'none';
             logoutBtn.style.display = 'flex';
             lockInput.value = ''; lockError.style.display = 'none';
@@ -2050,20 +2052,18 @@
         async function initApp() {
             loadFromLocalStorage(); loadHistoryFromLocalStorage();
             const loaded = await loadFirebase();
-            // Require a password on every fresh launch. A successful online Firebase login
-            // caches only a SHA-256 verifier so the same password can unlock offline later.
-            appLockModal.style.display = 'flex';
-            logoutBtn.style.display = 'none';
+            // Keep the app unlocked across reloads until the user explicitly logs out.
+            const wasUnlocked = localStorage.getItem('test1_logged_in') === 'true';
+            appLockModal.style.display = wasUnlocked ? 'none' : 'flex';
+            logoutBtn.style.display = wasUnlocked ? 'flex' : 'none';
             lockError.style.display = 'none';
             lockBtn.addEventListener('click', verifyAppPassword);
             lockInput.addEventListener('keyup', e => { if (e.key === 'Enter') verifyAppPassword(); });
             if (loaded) {
                 fb.onAuth(fb.auth, async user => {
                     if (user) {
-                        appLockModal.style.display = 'flex';
-                        logoutBtn.style.display = 'none';
-                        // Don't bypass the password prompt merely because Firebase restored a session.
-                        if (navigator.onLine) {
+                        // Firebase session restoration must not re-open the password screen.
+                        if (localStorage.getItem('test1_logged_in') === 'true' && navigator.onLine) {
                             await syncLocalToCloud();
                             loadFirebaseData();
                         }
@@ -2071,10 +2071,12 @@
                 });
             }
             logoutBtn.addEventListener('click', async () => {
+                localStorage.removeItem('test1_logged_in');
                 try { if (fbReady) await fb.signOut(fb.auth); } catch (e) {}
                 appLockModal.style.display = 'flex'; logoutBtn.style.display = 'none';
                 lockInput.value = ''; lockError.style.display = 'none'; lockInput.focus();
             });
+            if (wasUnlocked) showUnlocked();
         }
 
         if ('serviceWorker' in navigator) {
