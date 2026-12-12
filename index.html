@@ -416,7 +416,8 @@
                 const auth = fAuth.getAuth(app);
                 fb = {
                     ref: fdb.ref, push: fdb.push, onValue: fdb.onValue, remove: fdb.remove,
-                    update: fdb.update, get: fdb.get, db, auth,
+                    update: fdb.update, get: fdb.get,
+                    onChildAdded: fdb.onChildAdded, onChildChanged: fdb.onChildChanged, onChildRemoved: fdb.onChildRemoved, db, auth,
                     signIn: fAuth.signInWithEmailAndPassword, signOut: fAuth.signOut,
                     onAuth: fAuth.onAuthStateChanged,
                     recordsRef: fdb.ref(db, 'users'), historyRef: fdb.ref(db, 'history')
@@ -733,24 +734,108 @@
             return allowed;
         }
 
-        function loadFirebaseData() {
+        // Realtime child listeners: after the initial child transfer, Firebase sends
+        // only changed/added/removed records. This keeps cross-device updates live
+        // without requiring a page refresh or repeatedly downloading the full table.
+        let recordsStreamStarted = false;
+        let historyStreamStarted = false;
+        let recordsStreamCache = {};
+        let historyStreamCache = {};
+        let recordsStreamTimer = null;
+        let historyStreamTimer = null;
+        const realtimeUnsubscribers = [];
+
+        function applyRemoteRecordsCache() {
+            if (localStorage.getItem('att_dirty') === '1') return;
+            const fbV = Number(recordsStreamCache._v || 0);
+            if (fbV < localVersion) return;
+            const clean = {};
+            Object.entries(recordsStreamCache).forEach(([key, value]) => {
+                if (key !== '_v' && value != null) clean[key] = value;
+            });
+            const youthOnly = keepFileHolderStudents(clean);
+            populateTable(youthOnly);
+            localStorage.setItem('attendance_students', JSON.stringify(youthOnly));
+            localVersion = fbV;
+            localStorage.setItem('att_v', String(fbV));
+            localStorage.setItem('attendance_deleted', '[]');
+        }
+
+        function scheduleRecordsCacheApply() {
+            clearTimeout(recordsStreamTimer);
+            recordsStreamTimer = setTimeout(applyRemoteRecordsCache, 350);
+        }
+
+        function applyRemoteHistoryCache() {
+            const arr = Object.entries(historyStreamCache)
+                .filter(([, value]) => value != null)
+                .map(([key, value]) => ({ firebaseKey: key, ...value }));
+            localStorage.setItem('attendance_history', JSON.stringify(arr));
+            if (historyModal.classList.contains('active')) renderHistory(historyStreamCache);
+        }
+
+        function scheduleHistoryCacheApply() {
+            clearTimeout(historyStreamTimer);
+            historyStreamTimer = setTimeout(applyRemoteHistoryCache, 250);
+        }
+
+        async function loadFirebaseData() {
             loadFromLocalStorage();
             if (!fbReady || !navigator.onLine) return;
-            if (unsubscribeRecords) { try { unsubscribeRecords(); } catch(e) {} }
-            unsubscribeRecords = fb.onValue(fb.recordsRef, (snap) => {
-                const rawData = snap.exists() ? snap.val() : {};
-                const fbV = rawData._v || 0;
-                if (localStorage.getItem('att_dirty') === '1') return;
-                if (fbV < localVersion) return;
-                const data = { ...rawData }; delete data._v;
-                const clean = {};
-                for (const [k, v] of Object.entries(data)) { if (v !== null) clean[k] = v; }
-                const fileHolderOnly = keepFileHolderStudents(clean);
-                populateTable(fileHolderOnly);
-                localStorage.setItem('attendance_students', JSON.stringify(fileHolderOnly));
-                localVersion = fbV; localStorage.setItem('att_v', String(fbV));
-                localStorage.setItem('attendance_deleted', '[]');
-            }, (err) => { console.error("Firebase read error:", err); });
+
+            if (!recordsStreamStarted) {
+                recordsStreamStarted = true;
+                try {
+                    // One initial snapshot builds a complete baseline. The live
+                    // listeners below then process only individual child changes.
+                    const snap = await fb.get(fb.recordsRef);
+                    recordsStreamCache = snap.exists() ? (snap.val() || {}) : {};
+                    applyRemoteRecordsCache();
+                } catch (err) { console.warn('Initial attendance read failed:', err); }
+
+                realtimeUnsubscribers.push(
+                    fb.onChildAdded(fb.recordsRef, snap => {
+                        // Existing children are replayed once when a child listener
+                        // attaches. Ignore those baseline keys; accept only new rows.
+                        if (Object.prototype.hasOwnProperty.call(recordsStreamCache, snap.key)) return;
+                        recordsStreamCache[snap.key] = snap.val();
+                        scheduleRecordsCacheApply();
+                    }),
+                    fb.onChildChanged(fb.recordsRef, snap => {
+                        recordsStreamCache[snap.key] = snap.val();
+                        scheduleRecordsCacheApply();
+                    }),
+                    fb.onChildRemoved(fb.recordsRef, snap => {
+                        delete recordsStreamCache[snap.key];
+                        scheduleRecordsCacheApply();
+                    })
+                );
+            }
+
+            if (!historyStreamStarted) {
+                historyStreamStarted = true;
+                try {
+                    const snap = await fb.get(fb.historyRef);
+                    historyStreamCache = snap.exists() ? (snap.val() || {}) : {};
+                    applyRemoteHistoryCache();
+                } catch (err) { console.warn('Initial history read failed:', err); }
+
+                realtimeUnsubscribers.push(
+                    fb.onChildAdded(fb.historyRef, snap => {
+                        if (Object.prototype.hasOwnProperty.call(historyStreamCache, snap.key)) return;
+                        historyStreamCache[snap.key] = snap.val();
+                        scheduleHistoryCacheApply();
+                    }),
+                    fb.onChildChanged(fb.historyRef, snap => {
+                        historyStreamCache[snap.key] = snap.val();
+                        scheduleHistoryCacheApply();
+                    }),
+                    fb.onChildRemoved(fb.historyRef, snap => {
+                        delete historyStreamCache[snap.key];
+                        scheduleHistoryCacheApply();
+                    })
+                );
+            }
         }
 
         // Live mirror from the Fre Haymanot student app:
@@ -984,7 +1069,7 @@
             if (fbReady) {
                 await syncLocalToCloud();
                 loadFirebaseData();
-                loadHistoryFromFirebase();
+                if (historyModal.classList.contains('active')) loadHistoryFromFirebase();
             }
             if (!youthSourceUnsubscribe) startYouthSourceMirror();
         });
@@ -1106,17 +1191,11 @@
                 else renderHistory({});
             } catch(e) { renderHistory({}); }
         }
+        // History uses the same lightweight child-level realtime stream.
         function loadHistoryFromFirebase() {
             loadHistoryFromLocalStorage();
             if (!fbReady || !navigator.onLine) return;
-            if (unsubscribeHistory) { try { unsubscribeHistory(); } catch(e) {} }
-            unsubscribeHistory = fb.onValue(fb.historyRef, (snap) => {
-                const data = snap.exists() ? snap.val() : {};
-                renderHistory(data);
-                const arr = [];
-                for (const [k, v] of Object.entries(data)) { if (v !== null) arr.push({ firebaseKey: k, ...v }); }
-                localStorage.setItem('attendance_history', JSON.stringify(arr));
-            }, (err) => { console.error("Firebase history error:", err); });
+            loadFirebaseData();
         }
         function queueHistoryDeletion(id) {
             let pending = JSON.parse(localStorage.getItem('att_pending_hist_del') || '[]');
@@ -1355,7 +1434,7 @@
         });
         settingBtn.addEventListener('click', function (e) { e.stopPropagation(); vibrate(30); settingsPanel.classList.toggle('active'); });
         settingsCloseBtn.addEventListener('click', () => settingsPanel.classList.remove('active'));
-        optHistory.addEventListener('click', () => { vibrate(30); settingsPanel.classList.remove('active'); historyModal.classList.add('active'); history.pushState({ page: 'history' }, ''); });
+        optHistory.addEventListener('click', () => { vibrate(30); settingsPanel.classList.remove('active'); historyModal.classList.add('active'); loadHistoryFromFirebase(); history.pushState({ page: 'history' }, ''); });
         historyCloseBtn.addEventListener('click', () => historyModal.classList.remove('active'));
         historyViewCloseBtn.addEventListener('click', () => historyViewModal.classList.remove('active'));
         document.getElementById('close-list').addEventListener('click', () => { vibrate(30); listOverlay.classList.remove('active'); });
@@ -1937,7 +2016,6 @@
                         if (navigator.onLine) {
                             await syncLocalToCloud();
                             loadFirebaseData();
-                            loadHistoryFromFirebase();
                             startYouthSourceMirror();
                         }
                     } else {
