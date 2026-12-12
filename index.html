@@ -2005,45 +2005,76 @@
         });
 
 
+        const TEST1_LOCAL_PASSWORD_HASH_KEY = 'test1_offline_password_hash_v1';
+        async function hashOfflinePassword(value) {
+            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+            return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+        function showUnlocked() {
+            appLockModal.style.display = 'none';
+            logoutBtn.style.display = 'flex';
+            lockInput.value = ''; lockError.style.display = 'none';
+            if (navigator.onLine) startYouthSourceMirror();
+        }
+        async function verifyAppPassword() {
+            const password = lockInput.value;
+            if (!password) { lockError.textContent = 'Enter Password'; lockError.style.display = 'block'; return; }
+            lockBtn.disabled = true;
+            try {
+                const enteredHash = await hashOfflinePassword(password);
+                if (navigator.onLine && fbReady) {
+                    try {
+                        await fb.signIn(fb.auth, EMAIL, password);
+                        localStorage.setItem(TEST1_LOCAL_PASSWORD_HASH_KEY, enteredHash);
+                        showUnlocked();
+                        return;
+                    } catch (onlineError) {
+                        // If the network/auth service is unavailable, verify against the previously cached hash.
+                        if (localStorage.getItem(TEST1_LOCAL_PASSWORD_HASH_KEY) === enteredHash) { showUnlocked(); return; }
+                        throw onlineError;
+                    }
+                }
+                if (localStorage.getItem(TEST1_LOCAL_PASSWORD_HASH_KEY) === enteredHash) { showUnlocked(); }
+                else {
+                    lockError.textContent = localStorage.getItem(TEST1_LOCAL_PASSWORD_HASH_KEY)
+                        ? 'Incorrect Password' : 'Connect online and unlock once to enable offline password access.';
+                    lockError.style.display = 'block';
+                }
+            } catch (e) {
+                lockError.textContent = localStorage.getItem(TEST1_LOCAL_PASSWORD_HASH_KEY) === await hashOfflinePassword(password)
+                    ? '' : 'Incorrect Password or offline password not cached';
+                if (lockError.textContent) lockError.style.display = 'block';
+            } finally { lockBtn.disabled = false; }
+        }
+
         async function initApp() {
             loadFromLocalStorage(); loadHistoryFromLocalStorage();
             const loaded = await loadFirebase();
+            // Require a password on every fresh launch. A successful online Firebase login
+            // caches only a SHA-256 verifier so the same password can unlock offline later.
+            appLockModal.style.display = 'flex';
+            logoutBtn.style.display = 'none';
+            lockError.style.display = 'none';
+            lockBtn.addEventListener('click', verifyAppPassword);
+            lockInput.addEventListener('keyup', e => { if (e.key === 'Enter') verifyAppPassword(); });
             if (loaded) {
                 fb.onAuth(fb.auth, async user => {
                     if (user) {
-                        localStorage.setItem('offline_auth', '1');
-                        appLockModal.style.display = 'none'; logoutBtn.style.display = 'flex';
+                        appLockModal.style.display = 'flex';
+                        logoutBtn.style.display = 'none';
+                        // Don't bypass the password prompt merely because Firebase restored a session.
                         if (navigator.onLine) {
                             await syncLocalToCloud();
                             loadFirebaseData();
-                            startYouthSourceMirror();
                         }
-                    } else {
-                        appLockModal.style.display = 'flex'; logoutBtn.style.display = 'none';
-                        lockInput.value = ''; lockError.style.display = 'none'; lockInput.focus();
                     }
                 });
-                lockBtn.addEventListener('click', async () => { try { await fb.signIn(fb.auth, EMAIL, lockInput.value); } catch(e) { lockError.style.display = 'block'; lockInput.value = ''; } });
-                lockInput.addEventListener('keyup', e => { if (e.key === 'Enter') lockBtn.click(); });
-                logoutBtn.addEventListener('click', async () => { await fb.signOut(fb.auth); });
-            } else {
-                const wasAuth = localStorage.getItem('offline_auth');
-                if (wasAuth) {
-                    appLockModal.style.display = 'none';
-                    logoutBtn.style.display = 'flex';
-                    startYouthSourceMirror();
-                }
-                else { appLockModal.style.display = 'flex'; lockInput.focus(); }
-                lockBtn.addEventListener('click', () => {
-                    if (lockInput.value === 'Debebe!') { localStorage.setItem('offline_auth', '1'); appLockModal.style.display = 'none'; logoutBtn.style.display = 'flex'; }
-                    else { lockError.style.display = 'block'; lockInput.value = ''; lockInput.focus(); }
-                });
-                lockInput.addEventListener('keyup', e => { if (e.key === 'Enter') lockBtn.click(); });
-                logoutBtn.addEventListener('click', () => {
-                    localStorage.removeItem('offline_auth'); appLockModal.style.display = 'flex';
-                    logoutBtn.style.display = 'none'; lockInput.value = ''; lockError.style.display = 'none'; lockInput.focus();
-                });
             }
+            logoutBtn.addEventListener('click', async () => {
+                try { if (fbReady) await fb.signOut(fb.auth); } catch (e) {}
+                appLockModal.style.display = 'flex'; logoutBtn.style.display = 'none';
+                lockInput.value = ''; lockError.style.display = 'none'; lockInput.focus();
+            });
         }
 
         if ('serviceWorker' in navigator) {
