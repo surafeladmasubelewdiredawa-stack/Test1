@@ -853,9 +853,12 @@
             return 'YOUTH_' + String(sourceId || '').replaceAll('.', '_').replaceAll('#', '_').replaceAll('$', '_').replaceAll('[', '_').replaceAll(']', '_').replaceAll('/', '_');
         }
         function applyYouthSourceRoster(rawRoster) {
+            // A missing/null node can be a transient database/read state. Do not
+            // interpret it as an intentional empty roster and erase local marks.
+            if (rawRoster == null || (typeof rawRoster !== 'object')) return;
             const sourceStudents = Array.isArray(rawRoster)
                 ? rawRoster
-                : Object.entries(rawRoster || {}).map(([id, st]) => st ? { ...st, id: st.id || id } : null);
+                : Object.entries(rawRoster).map(([id, st]) => st ? { ...st, id: st.id || id } : null);
             // A source ID is the unique identity. Ignore repeated entries for the
             // same ID before merging so a stream replay cannot create duplicates.
             const seenSourceIds = new Set();
@@ -905,7 +908,7 @@
                 .replace(/[\u200b-\u200f\uFEFF]/g, '')
                 .replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
             const normalizeStudentPhone = value => String(value || '').replace(/\D/g, '').replace(/^0+/, '');
-            const existingStudents = Object.entries(next);
+            const existingStudents = Object.entries(current);
             const importedIdentities = new Set();
             const importedNames = new Set();
             const importedPhones = new Set();
@@ -913,10 +916,10 @@
             youth.forEach(st => {
                 const sourceId = String(st.id);
                 const generatedKey = youthTargetKey(sourceId);
-                const linkedOld = current[generatedKey] || oldBySourceId.get(sourceId) || {};
+                const linkedOld = current[generatedKey] || oldBySourceId.get(sourceId) || null;
                 const fullName = sourceField(st, ['fullName', 'user'],
-                    `${st.firstName || ''} ${st.lastName || ''}`.trim() || linkedOld.name || '');
-                const genderValue = sourceField(st, ['gender', 'sex'], linkedOld.gender || '');
+                    `${st.firstName || ''} ${st.lastName || ''}`.trim() || (linkedOld && linkedOld.name) || '');
+                const genderValue = sourceField(st, ['gender', 'sex'], (linkedOld && linkedOld.gender) || '');
                 const incomingName = normalizeStudentText(fullName);
                 const incomingPhone = normalizeStudentPhone(st.phone);
                 const incomingGender = normalizeStudentText(genderValue);
@@ -936,7 +939,7 @@
                 }
                 if (!matchedKey && (incomingPhone || incomingName)) {
                     for (const [candidateKey, candidate] of existingStudents) {
-                        if (!next[candidateKey] || !candidate) continue;
+                        if (!candidate) continue;
                         const candidatePhone = normalizeStudentPhone(candidate.phone);
                         const candidateName = normalizeStudentText(candidate.fullname || candidate.fullName || candidate.user || candidate.name);
                         const candidateGender = normalizeStudentText(candidate.gender || candidate.sex);
@@ -947,7 +950,7 @@
                     }
                 }
                 const key = matchedKey || generatedKey;
-                const old = next[key] || linkedOld || {};
+                const old = next[key] || linkedOld || (matchedKey ? current[matchedKey] : null) || {};
                 const timestamp = Number(st.timestamp || 0);
                 const stampDate = timestamp ? new Date(timestamp) : null;
                 const blankMarks = Array.from({ length: 26 }, () => ({ html: '', value: '', title: '', date: '' }));
